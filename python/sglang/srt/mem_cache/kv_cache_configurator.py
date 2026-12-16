@@ -200,22 +200,6 @@ def dflash_launch_buffer_capacity(
     return max(1, cap)
 
 
-def resolve_draft_probs_vocab_size(
-    token_map_path: Optional[str], target_vocab_size: int
-) -> int:
-    """Width of the draft proposal-probability tensor's vocabulary axis.
-
-    The FR-Spec token map reduces the selector head's output vocabulary; the
-    sampling path sizes ``draft_probs`` from ``next_token_logits.shape[-1]``,
-    so read the same row count from the map rather than the target vocab.
-    """
-    if token_map_path is not None:
-        from sglang.srt.speculative.spec_utils import load_token_map
-
-        return int(len(load_token_map(token_map_path)))
-    return int(target_vocab_size)
-
-
 def dflash_lazy_spec_reservation_plan(
     *,
     widths: tuple[int, ...],
@@ -2073,9 +2057,12 @@ class KVCacheConfigurator:
         capacity = dflash_launch_buffer_capacity(
             get_schedule().max_running_requests, decode_max_bs
         )
-        vocab = resolve_draft_probs_vocab_size(
-            spec.speculative_token_map, self.model_config.vocab_size
-        )
+        # The scratch's vocabulary axis is the target verify-logits width that
+        # the sampling accept path reads from ``next_token_logits.shape[-1]``,
+        # never the FR-Spec token-map shortlist: the map only reduces the draft
+        # candidate projection, whose ids are mapped back to global ids before
+        # the dense scatter. A token-map filename does not shrink this tensor.
+        vocab = int(self.model_config.vocab_size)
         # The engine's own post-ready free-memory floor: Triton loads that
         # arrive below this reading are the warning/OOM class this reservation
         # has to absorb.

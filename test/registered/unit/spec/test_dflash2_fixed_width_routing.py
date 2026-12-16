@@ -483,6 +483,7 @@ def _runner_stub(role, pool, events):
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(model_type="plain", get_text_config=lambda: None),
             linear_attn_registry_result=None,
+            vocab_size=VOCAB,
         ),
         model=SimpleNamespace(
             lm_head=SimpleNamespace(weight=torch.zeros((1, 1))),
@@ -1217,8 +1218,12 @@ class TestSelectorSamplingScratch(_WidthCase):
     def test_launch_provisions_probs_for_every_routed_width(self):
         # Auto KV sizing subtracts the launch provision for every routed width;
         # launch has to allocate that same scratch before the first sampled
-        # round, so the reservation is consumed where it was planned.
-        worker = self._launched(selector_vocab=VOCAB)
+        # round, so the reservation is consumed where it was planned. The
+        # FR-Spec candidate head is the reduced shortlist (a quarter of the
+        # target vocab here) and must NOT size the scratch: the sampling accept
+        # path scatters global ids into a target-vocab tensor.
+        worker = self._launched(selector_vocab=VOCAB // 4)
+        self.assertEqual(worker._draft_probs_vocab_size(), VOCAB)
         for width, state in worker._dflash_widths.items():
             self.assertEqual(state.probs_cap, MAX_RUNNING_REQUESTS, width)
             self.assertIsNotNone(state.draft_probs, width)

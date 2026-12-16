@@ -716,18 +716,26 @@ class DFlashWorkerV2(BaseSpecWorker):
         return max(1, cap)
 
     def _draft_probs_vocab_size(self) -> Optional[int]:
-        """Output vocabulary width of the selector's proposal-probability scratch."""
-        head = getattr(self.draft_model, "candidate_head", None)
-        if head is not None:
-            return int(head.width)
-        token_map = get_spec().speculative_token_map
-        if token_map is not None:
-            return int(len(load_token_map(token_map)))
-        vocab = getattr(
-            getattr(self.draft_model_runner, "model_config", None),
-            "vocab_size",
+        """Output vocabulary width of the selector's proposal-probability scratch.
+
+        The sampling accept path sizes ``draft_probs`` from the target verify
+        ``next_token_logits.shape[-1]``, i.e. the target vocabulary. The FR-Spec
+        ``candidate_head`` is only the reduced projection the selector drafts
+        through (its ids are mapped back to global ids), so its width must not
+        size this scratch.
+        """
+        target_model_config = getattr(
+            getattr(self._target_worker, "model_runner", None),
+            "model_config",
             None,
         )
+        vocab = getattr(target_model_config, "vocab_size", None)
+        if vocab is None:
+            vocab = getattr(
+                getattr(self.draft_model_runner, "model_config", None),
+                "vocab_size",
+                None,
+            )
         return None if vocab is None else int(vocab)
 
     def init_cuda_graphs(self):

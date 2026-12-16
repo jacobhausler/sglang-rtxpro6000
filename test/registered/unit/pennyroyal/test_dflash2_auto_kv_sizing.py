@@ -6,9 +6,9 @@ so it has to subtract that planned provision (plus the engine's post-ready
 kernel-load floor) from the pool budget or the first sampled round OOMs on a
 high static fraction.
 
-These tests pin the arithmetic, the launch capacity mirror, the FR-Spec token
-map vocabulary source, the boot-log figure, and the gating that keeps
-non-selector DFLASH untouched.
+These tests pin the arithmetic, the launch capacity mirror, the target-vocab
+source (a token map never shrinks it), the boot-log figure, and the gating that
+keeps non-selector DFLASH untouched.
 """
 
 import tempfile
@@ -83,14 +83,32 @@ class TestDFlashLazySizingArithmetic(CustomTestCase):
             plan["total_bytes"], plan["draft_probs_bytes"] + (1 << 30)
         )
 
-    def test_vocab_comes_from_the_token_map_when_present(self):
+    def test_token_map_does_not_shrink_the_reservation_vocab(self):
+        # The FR-Spec map only reduces the draft candidate projection; the
+        # dense proposal-probability scratch is sized from the target verify
+        # logits width (248320 on the shipped Flash-Next DFlash2 profile), with
+        # a 65,536-row map installed, not its shortlist length.
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "frspec.pt"
-            torch.save(torch.arange(37, dtype=torch.int64), path)
-            self.assertEqual(
-                kc.resolve_draft_probs_vocab_size(str(path), 151936), 37
+            path = Path(tmp) / "frspec64k.pt"
+            torch.save(torch.arange(65536, dtype=torch.int64), path)
+            plan = _reservation(
+                SimpleNamespace(
+                    is_draft_worker=False,
+                    spec_algorithm=SpeculativeAlgorithm.DFLASH,
+                    model_config=SimpleNamespace(vocab_size=248320),
+                ),
+                spec=dict(
+                    speculative_adaptive=True,
+                    speculative_adaptive_config=str(DFLASH2_POLICY),
+                    speculative_token_map=str(path),
+                    speculative_num_draft_tokens=6,
+                ),
             )
-        self.assertEqual(kc.resolve_draft_probs_vocab_size(None, 151936), 151936)
+        self.assertEqual(plan["vocab"], 248320)
+        self.assertEqual(plan["capacity"], 256)
+        self.assertEqual(plan["widths"], [4, 6])
+        self.assertEqual(plan["draft_probs_bytes"], 256 * (5 + 3) * 248320 * 4)
+        self.assertEqual(plan["draft_probs_bytes"], 2034237440)
 
 
 def _reservation(fake, *, spec, max_running=6, decode_max_bs=256):
@@ -160,7 +178,7 @@ class TestDFlashLazySizingGate(CustomTestCase):
             )
         self.assertIsNotNone(plan)
         self.assertEqual(plan["widths"], [6])
-        self.assertEqual(plan["vocab"], 17)
+        self.assertEqual(plan["vocab"], 151936)
 
     def test_non_selector_and_draft_and_non_dflash_are_untouched(self):
         no_selector = _reservation(
