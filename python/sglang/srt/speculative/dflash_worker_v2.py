@@ -715,6 +715,21 @@ class DFlashWorkerV2(BaseSpecWorker):
             cap = max(cap, max(cuda_graph_bs))
         return max(1, cap)
 
+    def _draft_probs_vocab_size(self) -> Optional[int]:
+        """Output vocabulary width of the selector's proposal-probability scratch."""
+        head = getattr(self.draft_model, "candidate_head", None)
+        if head is not None:
+            return int(head.width)
+        token_map = get_spec().speculative_token_map
+        if token_map is not None:
+            return int(len(load_token_map(token_map)))
+        vocab = getattr(
+            getattr(self.draft_model_runner, "model_config", None),
+            "vocab_size",
+            None,
+        )
+        return None if vocab is None else int(vocab)
+
     def init_cuda_graphs(self):
         capture_decode_cuda_graph = (
             get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
@@ -742,10 +757,21 @@ class DFlashWorkerV2(BaseSpecWorker):
             # and the addresses captured graphs baked stay put for the process
             # lifetime, so a C1<->Cn transition costs only reference swaps.
             cap = self._launch_buffer_capacity()
+            probs_vocab = (
+                self._draft_probs_vocab_size() if self.selector is not None else None
+            )
             for steps in self.adaptive_controller.candidate_steps:
                 routed = self._dflash_width(steps + 1)
                 routed.ensure_scratch(cap, self.device)
                 routed.ensure_bonus(cap, self.device)
+                if probs_vocab is not None and routed.draft_probs is None:
+                    # Provision the dense proposal-probability scratch at launch
+                    # with the other width-bound buffers, not lazily on the first
+                    # sampled round: auto KV sizing subtracts this same capacity
+                    # so the allocation lands inside the reserved headroom.
+                    routed.provision_probs(
+                        cap, probs_vocab, self.device, min_cap=cap
+                    )
             self._apply_width_state(launch_width)
         # Nothing captured for the launch width means nothing for the routed
         # widths either; the builder inherits this (see _width_capture_scope).

@@ -684,6 +684,7 @@ class _WidthCase(CustomTestCase):
         max_running_requests=MAX_RUNNING_REQUESTS,
         low_memory=False,
         real_sampler=False,
+        selector_vocab=None,
     ):
         if low_memory:
             # The <1 GB fallback: a CUDA device that is out of memory, so the
@@ -693,6 +694,9 @@ class _WidthCase(CustomTestCase):
         worker = _Worker(
             launch_width, DFLASH2_POLICY, self.captures, [], real_sampler=real_sampler
         )
+        if selector_vocab is not None:
+            worker.selector = object()
+            worker.draft_model.candidate_head = SimpleNamespace(width=selector_vocab)
         if (
             buckets is not None
             or max_running_requests != MAX_RUNNING_REQUESTS
@@ -1209,6 +1213,25 @@ class TestSelectorSamplingScratch(_WidthCase):
                 outside = mass.clone()
                 outside[ids] = 0.0
                 assert float(outside.sum()) == 0.0
+
+    def test_launch_provisions_probs_for_every_routed_width(self):
+        # Auto KV sizing subtracts the launch provision for every routed width;
+        # launch has to allocate that same scratch before the first sampled
+        # round, so the reservation is consumed where it was planned.
+        worker = self._launched(selector_vocab=VOCAB)
+        for width, state in worker._dflash_widths.items():
+            self.assertEqual(state.probs_cap, MAX_RUNNING_REQUESTS, width)
+            self.assertIsNotNone(state.draft_probs, width)
+            self.assertEqual(
+                tuple(state.draft_probs.shape),
+                (MAX_RUNNING_REQUESTS, width - 1, VOCAB),
+                width,
+            )
+
+    def test_without_a_selector_probs_stay_lazy(self):
+        worker = self._launched()
+        for width, state in worker._dflash_widths.items():
+            self.assertIsNone(state.draft_probs, width)
 
     def test_repeated_joins_and_drains_never_reallocate_the_scratch(self):
         worker = self._launched()

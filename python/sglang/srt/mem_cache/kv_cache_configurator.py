@@ -154,6 +154,102 @@ def mm_runtime_reservation_gb(
     return reserved_mb / 1024
 
 
+DFLASH_PROBS_ELEMENT_BYTES = 4  # dense fp32 proposal-probability scratch
+
+
+def dflash_probs_widths(
+    *,
+    speculative_adaptive: bool,
+    speculative_adaptive_config: Optional[str],
+    speculative_num_draft_tokens: Optional[int],
+) -> tuple[int, ...]:
+    """Verify-block widths whose dense proposal-probability scratch is retained.
+
+    The width equals ``steps + 1`` at topk=1, matching the DFLASH worker's
+    ``provision_probs`` shape ``(capacity, width - 1, vocabulary)``.
+    """
+    if speculative_adaptive:
+        from sglang.srt.speculative.adaptive_spec_params import (
+            dflash_fixed_width_routing,
+        )
+
+        routing = dflash_fixed_width_routing(cfg_path=speculative_adaptive_config)
+        return tuple(sorted({int(steps) + 1 for steps in routing.values()}))
+    if speculative_num_draft_tokens is not None:
+        width = int(speculative_num_draft_tokens)
+        if width > 1:
+            return (width,)
+    return ()
+
+
+def dflash_launch_buffer_capacity(
+    max_running_requests: Optional[int],
+    decode_cuda_graph_max_bs: Optional[int],
+    capture_bs: Optional[list[int]] = None,
+) -> int:
+    """The launch-time row ceiling every routed width is provisioned at.
+
+    Mirrors ``DFlashWorkerV2._launch_buffer_capacity`` so sizing and allocation
+    cannot disagree about the capacity that is subtracted here.
+    """
+    cap = int(max_running_requests or 0)
+    if decode_cuda_graph_max_bs:
+        cap = max(cap, int(decode_cuda_graph_max_bs))
+    if capture_bs:
+        cap = max(cap, max(int(bs) for bs in capture_bs))
+    return max(1, cap)
+
+
+def resolve_draft_probs_vocab_size(
+    token_map_path: Optional[str], target_vocab_size: int
+) -> int:
+    """Width of the draft proposal-probability tensor's vocabulary axis.
+
+    The FR-Spec token map reduces the selector head's output vocabulary; the
+    sampling path sizes ``draft_probs`` from ``next_token_logits.shape[-1]``,
+    so read the same row count from the map rather than the target vocab.
+    """
+    if token_map_path is not None:
+        from sglang.srt.speculative.spec_utils import load_token_map
+
+        return int(len(load_token_map(token_map_path)))
+    return int(target_vocab_size)
+
+
+def dflash_lazy_spec_reservation_plan(
+    *,
+    widths: tuple[int, ...],
+    capacity: int,
+    vocab: int,
+    kernel_preload_bytes: int = 0,
+) -> dict[str, Any]:
+    """Bytes an auto-sized KV pool must leave for post-sizing DFLASH scratch.
+
+    ``provision_probs`` lazily allocates one dense fp32 tensor per routed width
+    at the launch capacity; the auto sizer otherwise hands the whole residual
+    to the KV pool. The returned plan carries the exact per-width arithmetic so
+    the boot log can state the reservation as a measured boot figure.
+    """
+    per_width = {
+        int(width): int(capacity)
+        * (int(width) - 1)
+        * int(vocab)
+        * DFLASH_PROBS_ELEMENT_BYTES
+        for width in widths
+    }
+    draft_probs_bytes = sum(per_width.values())
+    kernel_preload_bytes = max(0, int(kernel_preload_bytes))
+    return {
+        "widths": sorted(per_width),
+        "capacity": int(capacity),
+        "vocab": int(vocab),
+        "per_width_bytes": per_width,
+        "draft_probs_bytes": draft_probs_bytes,
+        "kernel_preload_bytes": kernel_preload_bytes,
+        "total_bytes": draft_probs_bytes + kernel_preload_bytes,
+    }
+
+
 # base ratio of mamba pool size to max_running_requests. Under
 # SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK the decode-time skip frees one resident slot
 # per running request, so the base drops by 1 (overlap 5->4, lazy 4->3). no_buffer
@@ -1951,6 +2047,48 @@ class KVCacheConfigurator:
                     )
         return token_to_kv_pool_allocator
 
+    def _dflash_lazy_spec_reservation(self) -> Optional[dict[str, Any]]:
+        """Plan the post-sizing DFLASH draft-probs + kernel-load headroom.
+
+        ``provision_probs`` allocates its dense fp32 scratch lazily at the first
+        sampled round; without this subtraction auto KV sizing hands that memory
+        to the pool and the first sampled+prefill transient OOMs. Only the
+        selector DFLASH path carries the dense scratch: either width routing is
+        on, or an FR-Spec token map is installed.
+        """
+        if self.is_draft_worker or not self.spec_algorithm.is_dflash():
+            return None
+        spec = get_spec()
+        if not spec.speculative_adaptive and spec.speculative_token_map is None:
+            return None
+        widths = dflash_probs_widths(
+            speculative_adaptive=bool(spec.speculative_adaptive),
+            speculative_adaptive_config=spec.speculative_adaptive_config,
+            speculative_num_draft_tokens=spec.speculative_num_draft_tokens,
+        )
+        if not widths:
+            return None
+        cfg = get_exec().graph.cuda_graph_config
+        decode_max_bs = cfg.decode.max_bs if cfg is not None else None
+        capacity = dflash_launch_buffer_capacity(
+            get_schedule().max_running_requests, decode_max_bs
+        )
+        vocab = resolve_draft_probs_vocab_size(
+            spec.speculative_token_map, self.model_config.vocab_size
+        )
+        # The engine's own post-ready free-memory floor: Triton loads that
+        # arrive below this reading are the warning/OOM class this reservation
+        # has to absorb.
+        kernel_preload_bytes = int(
+            round(envs.SGLANG_TRITON_LOAD_WARNING_THRESHOLD_GB.get() * (1 << 30))
+        )
+        return dflash_lazy_spec_reservation_plan(
+            widths=widths,
+            capacity=capacity,
+            vocab=vocab,
+            kernel_preload_bytes=kernel_preload_bytes,
+        )
+
     def _profile_available_bytes(self, pre_model_load_memory: int) -> int:
         # KV pool budget = currently-free GPU memory minus the non-static runtime
         # slack (pre_model_load_memory * (1 - mem_fraction_static)). Whatever is
@@ -1982,7 +2120,27 @@ class KVCacheConfigurator:
             is_multimodal=self.model_config.is_multimodal,
             mm_feature_transport=get_mm().mm_feature_transport,
         )
-        rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
+        dflash_reservation = self._dflash_lazy_spec_reservation()
+        dflash_reservation_gb = 0.0
+        if dflash_reservation is not None:
+            dflash_reservation_gb = dflash_reservation["total_bytes"] / (1 << 30)
+            logger.info(
+                "KV pool lazy-spec reservation: -%.2f GiB "
+                "(draft_probs %.2f GiB: cap=%d widths=%s vocab=%d; "
+                "kernel preload %.2f GiB)",
+                dflash_reservation_gb,
+                dflash_reservation["draft_probs_bytes"] / (1 << 30),
+                dflash_reservation["capacity"],
+                dflash_reservation["widths"],
+                dflash_reservation["vocab"],
+                dflash_reservation["kernel_preload_bytes"] / (1 << 30),
+            )
+        rest_memory = (
+            available_gpu_memory
+            - slack_gb
+            - mm_reservation_gb
+            - dflash_reservation_gb
+        )
         if self.mambaish_config is not None:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
 
